@@ -293,23 +293,49 @@ function renderSettings(){const periods=state.settings.periods;return `<div clas
 function closeModal(){document.querySelector('#modal-root').innerHTML='';document.body.classList.remove('dialog-open');}
 function showModal(html,kind='normal'){const chart=kind==='chart';document.body.classList.add('dialog-open');document.querySelector('#modal-root').innerHTML=`<div class="modal-backdrop${chart?' chart-fullscreen-backdrop':''}"><div class="modal${chart?' chart-fullscreen':''}" role="dialog" aria-modal="true">${html}</div></div>`;const first=document.querySelector('.modal input:not([type=hidden]),.modal select,.modal button');first?.focus();}
 function modalHeader(title){return `<div class="modal-head"><h2>${esc(title)}</h2><button class="btn icon-only mini" data-action="close-modal" aria-label="Close">×</button></div>`;}
+// Suggest a continuous interval up to the present, starting at the previous record's end.
+// This only PREFILLS the form; the user can edit both times before saving.
+function suggestNewEntryRange(dayYMD, entries=state.entries, nowMs=Date.now()){
+ const day=dateFromYMD(dayYMD), dayStart=day.getTime(), dayEnd=addDays(day,1).getTime();
+ const todayYMD=localYMD(new Date(nowMs));
+ if(dayYMD===todayYMD){
+  const now=Math.floor(nowMs/60000)*60000;
+  // If a record already covers now, suggest the most recent unrecorded gap before it.
+  const current=entries.find(x=>x.start<now&&x.end>now);
+  const end=current?current.start:now;
+  const earlier=entries.filter(x=>x.end<=end);
+  const lastEnd=earlier.length?Math.max(...earlier.map(x=>x.end)):null;
+  // Even if yesterday's entry is the latest, we can continue from its end.
+  // Individual records are limited to 72 hours, so old gaps need manual entry.
+  const start=lastEnd!==null&&end-lastEnd<=72*ONE_HOUR
+   ?lastEnd : Math.max(dayStart,end-ONE_HOUR);
+  if(end>start)return {start,end,fromPrevious:lastEnd!==null&&start===lastEnd};
+  // No elapsed gap: avoid suggesting a future interval or an overlap.
+  return null;
+ }
+ // For an earlier/later selected day, keep entries within that day.
+ const dayEntries=entries.filter(x=>x.start<dayEnd&&x.end>dayStart);
+ const latest=dayEntries.length?Math.max(...dayEntries.map(x=>Math.min(x.end,dayEnd))):dayStart;
+ if(latest>dayStart&&latest<dayEnd)return {start:latest,end:Math.min(latest+ONE_HOUR,dayEnd),fromPrevious:true};
+ const end=Math.min(dayEnd,dayStart+10*ONE_HOUR);
+ return {start:Math.max(dayStart,end-ONE_HOUR),end,fromPrevious:false};
+}
+function suggestGapFill(start,end,isToday,nowMs=Date.now()){
+ const adjustedEnd=isToday?Math.min(end,Math.floor(nowMs/60000)*60000):end;
+ return adjustedEnd>start ? {start,end:adjustedEnd} : null;
+}
 function openEntryModal(existing=null,suggest=null){
- const current=state.entries.find(x=>x.id===existing);const date=dateFromYMD(ui.journalDate),startDay=date.getTime();
- let start,end;
+ const current=state.entries.find(x=>x.id===existing);
+ let start,end,fromPrevious=false;
  if(current){start=current.start;end=current.end;}
  else if(suggest){start=suggest.start;end=suggest.end;}
- else {
-   const dayEntries=journalDayEntries();const latest=dayEntries.length?Math.max(...dayEntries.map(x=>x.shownEnd)):startDay;
-   const now=Date.now(),dayEnd=addDays(date,1).getTime();
-   if(latest>startDay&&latest<dayEnd){start=latest;end=Math.min(dayEnd,Math.max(start+30*60000,ui.journalDate===localYMD(new Date())?now:start+ONE_HOUR));}
-   else {end=ui.journalDate===localYMD(new Date())?Math.floor(now/300000)*300000:Math.min(dayEnd,startDay+10*ONE_HOUR);start=Math.max(startDay,end-ONE_HOUR);}
-   if(end<=start)end=start+ONE_HOUR;
- }
+ else {const proposed=suggestNewEntryRange(ui.journalDate);if(!proposed){toast('No elapsed gap available here. Select another gap or edit the existing activity.');return;}start=proposed.start;end=proposed.end;fromPrevious=proposed.fromPrevious;}
  const available=state.labels.filter(l=>!l.archived&&!labelById(l.parentId)?.archived);
  if(!available.length){toast('Create a label before recording an activity.');setView('labels');return;}
  const currentLabel=current?.labelId||available[0].id;
  showModal(`${modalHeader(current?'Edit activity':'Add activity')}<form id="entry-form" class="modal-fields">
   <div class="form-row"><div class="field"><label for="entry-start">Start</label><input id="entry-start" type="datetime-local" name="start" value="${dateTimeLocal(start)}" required></div><div class="field"><label for="entry-end">End</label><input id="entry-end" type="datetime-local" name="end" value="${dateTimeLocal(end)}" required></div></div>
+  ${!current&&fromPrevious?'<div class="form-note">Starts when the previous recorded activity ended. Adjust the times if you did other activities during the gap.</div>':''}
   <div class="field"><label for="entry-label">Primary activity</label><select id="entry-label" name="label" required>${labelOptions(currentLabel)}</select><div class="form-note">Choosing a main label without a sublabel is fine.</div></div>
   <div class="field"><label for="entry-note">Optional description</label><textarea id="entry-note" name="note" maxlength="4000" placeholder="What did you do?">${esc(current?.note||'')}</textarea></div>
   <div class="field"><span class="field-label">Secondary tags (optional)</span><div class="tag-selector">${state.tags.filter(t=>!t.archived||current?.tags?.includes(t.id)).map(t=>`<label class="tag-option"><input type="checkbox" name="tag" value="${esc(t.id)}" ${current?.tags?.includes(t.id)?'checked':''}> ${esc(t.name)}</label>`).join('')||'<span class="hint">Create tags in Labels & tags if you need them.</span>'}</div><div class="form-note">Each tag applies to the entire interval; it never adds extra time.</div></div>
@@ -328,7 +354,12 @@ async function saveEntry(form){const f=new FormData(form);const start=Date.parse
  if(state.entries.some(x=>x.id!==id&&start<x.end&&end>x.start)){error.textContent='This interval overlaps an existing activity. Adjust the times or edit the existing interval.';return;}
  const record={id:id||uid(),start,end,labelId,note,tags};
  const ok=await commit(next=>{if(id){const i=next.entries.findIndex(x=>x.id===id);if(i<0)throw new Error('Entry not found');next.entries[i]=record;}else next.entries.push(record);},id?'Activity updated':'Activity saved');
- if(ok){ui.journalDate=localYMD(new Date(start));closeModal();render();}
+ if(ok){
+  // When an interval spans midnight, stay on the day the user was viewing.
+  const viewed=dateFromYMD(ui.journalDate),viewedStart=viewed.getTime(),viewedEnd=addDays(viewed,1).getTime();
+  if(end<=viewedStart||start>=viewedEnd)ui.journalDate=localYMD(new Date(start));
+  closeModal();render();
+ }
 }
 function openLabelModal(id=null,parentId=null){
  const label=id?labelById(id):null;
@@ -391,7 +422,7 @@ async function handleAction(action,el){
  if(action==='toggle-search'){ui.searchOpen=!ui.searchOpen;render();}
  if(action==='jump-to-entry'){const e=state.entries.find(e=>e.id===id);if(e){ui.journalDate=localYMD(new Date(e.start));render();openEntryModal(id);}}
  if(action==='add-entry')openEntryModal();
- if(action==='gap-entry'){let start=Number(el.dataset.start),end=Number(el.dataset.end);const today=ui.journalDate===localYMD(new Date());if(today)end=Math.min(end,Date.now());if(end-start>6*ONE_HOUR){if(today){start=Math.max(start,end-ONE_HOUR);}else{start=Math.max(start,dateFromYMD(ui.journalDate).getTime()+9*ONE_HOUR);end=Math.min(end,start+ONE_HOUR);}}if(end>start)openEntryModal(null,{start,end});else toast('There is no elapsed gap to fill.');}
+ if(action==='gap-entry'){const interval=suggestGapFill(Number(el.dataset.start),Number(el.dataset.end),ui.journalDate===localYMD(new Date()));if(interval)openEntryModal(null,interval);else toast('There is no elapsed gap to fill.');}
  if(action==='edit-entry')openEntryModal(id);
  if(action==='close-modal')closeModal();
  if(action==='expand-chart')openExpandedChart(el.dataset.chart);
